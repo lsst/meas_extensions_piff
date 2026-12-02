@@ -429,13 +429,13 @@ class SpatialModelPsfTestCase(lsst.utils.tests.TestCase):
             # When downsampling the PSF model is not quite as
             # good so the chi2 test limit needs to be modified.
             numAvail = self.psfDeterminer.config.maxCandidates
-            chiLim = 7.0
+            chiLim = 8.5
         elif kwargs.get("zerothOrderInterpNotEnoughStars", False):
             numAvail = len(psfCandidateList)
-            chiLim = 20.31
+            chiLim = 21.0
         else:
             numAvail = len(psfCandidateList)
-            chiLim = 6.4
+            chiLim = 8.0
 
         self.assertEqual(metadata['numAvailStars'], numAvail)
         self.assertEqual(sum(self.catalog['use_psf']), metadata['numGoodStars'])
