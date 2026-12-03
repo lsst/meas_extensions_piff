@@ -21,7 +21,7 @@
 
 from pathlib import Path
 
-import galsim  # noqa: F401
+import galsim
 import piff
 import unittest
 import numpy as np
@@ -42,6 +42,7 @@ from lsst.pipe.base import AlgorithmError
 from lsst.meas.base import SingleFrameMeasurementTask
 from lsst.meas.extensions.piff.piffPsfDeterminer import PiffPsfDeterminerConfig, PiffPsfDeterminerTask
 from lsst.meas.extensions.piff.piffPsfDeterminer import _validateGalsimInterpolant
+from lsst.meas.extensions.piff.piffPsf import PiffPsf
 from packaging.version import Version
 
 
@@ -698,6 +699,56 @@ class PiffConfigTestCase(lsst.utils.tests.TestCase):
             self.assertFalse(_validateGalsimInterpolant(interp))
             self.assertTrue(_validateGalsimInterpolant(f"galsim.{interp}"))
             self.assertTrue(eval(f"galsim.{interp}"))
+
+
+class PiffPsfCenteringTestCase(lsst.utils.tests.TestCase):
+    """Test that PiffPsf images are centered on the requested position"""
+
+    def makePiffPsf(self, size, sigma=1.5):
+        """Make a PiffPsf with a constant circular Gaussian model"""
+        interp = piff.Mean()
+        interp.mean = np.array([sigma, 0.0, 0.0])  # sigma, g1, g2
+        piffResult = piff.SimplePSF(piff.Gaussian(), interp)
+        piffResult.wcs = {0: galsim.PixelScale(1.0)}
+        piffResult.pointing = None
+        piffResult.stars = []
+        return PiffPsf(size, size, piffResult)
+
+    def getCentroid(self, image):
+        """Calculate the centroid of an image"""
+        bbox = image.getBBox()
+        xx = np.arange(bbox.getMinX(), bbox.getMaxX() + 1)
+        yy = np.arange(bbox.getMinY(), bbox.getMaxY() + 1)
+        total = image.array.sum()
+        return np.sum(image.array.sum(axis=0)*xx)/total, np.sum(image.array.sum(axis=1)*yy)/total
+
+    def testCentering(self):
+        """Images are centered on the position, including at half-integers
+
+        For an odd size, half-integer positions were previously offset by one
+        pixel; for an even size, positions with a fractional part below one
+        half were offset (DM-57340).
+        """
+        offsets = (0.0, 0.2, 0.5, 0.7, 0.4999)
+        for size in (25, 24):
+            psf = self.makePiffPsf(size)
+            for dx in offsets:
+                for dy in offsets:
+                    position = geom.Point2D(1000.0 + dx, 2000.0 + dy)
+                    with self.subTest(size=size, dx=dx, dy=dy):
+                        image = psf.computeImage(position)
+                        xCentroid, yCentroid = self.getCentroid(image)
+                        self.assertFloatsAlmostEqual(xCentroid, position.getX(), atol=1.0e-4)
+                        self.assertFloatsAlmostEqual(yCentroid, position.getY(), atol=1.0e-4)
+                        self.assertEqual(image.getDimensions(), geom.Extent2I(size, size))
+                        self.assertEqual(psf.computeImageBBox(position), image.getBBox())
+                        if size % 2 == 1:
+                            # The kernel image is centered on the origin
+                            # (for an even size, it's between pixels).
+                            kernelImage = psf.computeKernelImage(position)
+                            xCentroid, yCentroid = self.getCentroid(kernelImage)
+                            self.assertFloatsAlmostEqual(xCentroid, 0.0, atol=1.0e-4)
+                            self.assertFloatsAlmostEqual(yCentroid, 0.0, atol=1.0e-4)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

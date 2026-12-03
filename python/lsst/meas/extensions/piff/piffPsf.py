@@ -171,5 +171,12 @@ class PiffPsf(ImagePsf):
     def _doBBox(self, position, center):
         origin = -(self.dimensions//2)
         if center is None:
-            origin = Point2I(position) + origin
+            # Match the stamp drawn by piff.PSF.draw, which is centered on
+            # ceil(x - 0.5) for an odd size, and ceil(x) for an even size.
+            # Point2I(position) rounds to the nearest integer instead, which
+            # differs at half-integers (odd size) or for fractional parts
+            # below one half (even size).
+            xCenter = int(np.ceil(position.getX() - (0.5 if self.width % 2 == 1 else 0.0)))
+            yCenter = int(np.ceil(position.getY() - (0.5 if self.height % 2 == 1 else 0.0)))
+            origin = Point2I(xCenter, yCenter) + origin
         return Box2I(Point2I(origin), self.dimensions)
