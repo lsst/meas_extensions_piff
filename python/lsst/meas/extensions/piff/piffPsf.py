@@ -22,12 +22,14 @@
 __all__ = ["PiffPsf"]
 
 import pickle
+import galsim
 import piff
 from packaging.version import Version
 import numpy as np
 from lsst.afw.typehandling import StorableHelperFactory
 from lsst.meas.algorithms import ImagePsf
 from lsst.afw.image import Image, Color
+from lsst.afw.detection import InvalidPsfError
 from lsst.geom import Box2I, Point2I, Extent2I, Point2D
 import logging
 
@@ -40,6 +42,9 @@ class PiffPsf(ImagePsf):
 
     def __init__(self, width, height, piffResult, log=None):
         assert width == height
+        for name, value in (("width", width), ("height", height)):
+            if value <= 0 or value % 2 != 1:
+                raise ValueError(f"{name} must be a positive odd integer; got {value}.")
         ImagePsf.__init__(self)
         self.width = width
         self.height = height
@@ -108,14 +113,29 @@ class PiffPsf(ImagePsf):
         assert width == height
         return PiffPsf(width, height, self._piffResult)
 
-    def _doComputeImage(self, position, color):
-        return self._doImage(position, center=None, color=color)
+    def _doComputeBBox(self, position, color):
+        return Box2I(Point2I(-(self.dimensions // 2)), self.dimensions)
 
     def _doComputeKernelImage(self, position, color):
-        return self._doImage(position, center=True, color=color)
+        bbox = self.computeKernelBBox(position, color)
+        # For center=True, Piff's bbox matches ours, so we let it allocate
+        # the image.
+        gsimg = self._piffResult.draw(position.x, position.y,
+                                      stamp_size=self.width, center=True,
+                                      **self._color_kwargs(color))
+        return self._finish_galsim_image(gsimg, bbox, position)
 
-    def _doComputeBBox(self, position, color):
-        return self._doBBox(Point2I(0, 0), center=True)
+    def _doComputeImage(self, position, color):
+        bbox = self.computeImageBBox(position, color)
+        # We supply the bounds and an image to fill to make sure we don't
+        # assume Piff's rounding behavior.
+        gsimg = galsim.Image(self.width, self.height, dtype=np.float64,
+                             xmin=bbox.x.min, ymin=bbox.y.min)
+        gsimg = self._piffResult.draw(position.x, position.y,
+                                      stamp_size=self.width,
+                                      center=(position.x, position.y),
+                                      image=gsimg, **self._color_kwargs(color))
+        return self._finish_galsim_image(gsimg, bbox, position)
 
     def getAveragePosition(self):
         if self._averagePosition is None:
@@ -136,47 +156,33 @@ class PiffPsf(ImagePsf):
                 self._averageColor = Color()  # set value to nan.
         return self._averageColor
 
-    # Internal private methods
-
-    def _doImage(self, position, center, color=None):
-        # Follow Piff conventions for center.
-        # None => draw as if star at position
-        # True => draw in center of image
-        if self.hasColor:
-            if color is None or color.isIndeterminate():
-                meanColor = np.nan
-                if self._averageColor is None:
-                    meanColor = self.getAverageColor().getColorValue()
-                else:
-                    meanColor = self._averageColor.getColorValue()
-                kwargs = {'colorValue': meanColor}
-                # PSF model need a color information.
-                # Set to mean color from PSF fit right now.
+    def _color_kwargs(self, color):
+        """The color keywords for ``piff.PSF.draw``, or empty if the model has
+        no color dependence.
+        """
+        if not self.hasColor:
+            return {}
+        if color is None or color.isIndeterminate():
+            # The PSF model needs color information; use the mean from the fit.
+            if self._averageColor is None:
+                meanColor = self.getAverageColor().getColorValue()
             else:
-                ctype = color.getColorType()
-                if self._color_type != color.getColorType():
-                    raise ValueError(f"Invalid Color type. Need {self._color_type} but {ctype} is provided")
-                kwargs = {'colorValue': color.getColorValue()}
-        else:
-            kwargs = {}
-        gsimg = self._piffResult.draw(
-            position.x, position.y, stamp_size=self.width, center=center, **kwargs,
-        )
-        bbox = self._doBBox(position, center)
-        img = Image(bbox, dtype=np.float64)
-        img.array[:] = gsimg.array
-        img.array /= np.sum(img.array)
-        return img
+                meanColor = self._averageColor.getColorValue()
+            return {"colorValue": meanColor}
+        ctype = color.getColorType()
+        if self._color_type != ctype:
+            raise ValueError(f"Invalid Color type. Need {self._color_type} but {ctype} is provided")
+        return {"colorValue": color.getColorValue()}
 
-    def _doBBox(self, position, center):
-        origin = -(self.dimensions//2)
-        if center is None:
-            # Match the stamp drawn by piff.PSF.draw, which is centered on
-            # ceil(x - 0.5) for an odd size, and ceil(x) for an even size.
-            # Point2I(position) rounds to the nearest integer instead, which
-            # differs at half-integers (odd size) or for fractional parts
-            # below one half (even size).
-            xCenter = int(np.ceil(position.getX() - (0.5 if self.width % 2 == 1 else 0.0)))
-            yCenter = int(np.ceil(position.getY() - (0.5 if self.height % 2 == 1 else 0.0)))
-            origin = Point2I(xCenter, yCenter) + origin
-        return Box2I(Point2I(origin), self.dimensions)
+    @staticmethod
+    def _finish_galsim_image(gsimg, bbox, position):
+        """Flux-normalize a GalSim image and convert it to an lsst.afw one."""
+        flux = np.sum(gsimg.array)
+        if not (0.0 < flux < np.inf):
+            raise InvalidPsfError(
+                f"Invalid PSF rendered at ({position.x}, {position.y}) with total flux {flux}."
+            )
+        gsimg.array[...] /= flux
+        result = Image(gsimg.array, xy0=bbox.getMin(), dtype=np.float64)
+        assert result.getBBox() == bbox, "Should be guaranteed by caller."
+        return result

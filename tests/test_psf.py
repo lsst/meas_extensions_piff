@@ -701,21 +701,23 @@ class PiffConfigTestCase(lsst.utils.tests.TestCase):
             self.assertTrue(eval(f"galsim.{interp}"))
 
 
-class PiffPsfCenteringTestCase(lsst.utils.tests.TestCase):
-    """Test that PiffPsf images are centered on the requested position"""
+class SimplePiffPsfTestCase(lsst.utils.tests.TestCase):
+    """Tests of simple PSF invariants using a Simple, not-spatially-varying
+    Piff PSF.
+    """
 
-    def makePiffPsf(self, size, sigma=1.5):
+    def makePiffPsf(self, size, sigma=1.5, flux=1.0):
         """Make a PiffPsf with a constant circular Gaussian model"""
         interp = piff.Mean()
-        interp.mean = np.array([sigma, 0.0, 0.0])  # sigma, g1, g2
-        piffResult = piff.SimplePSF(piff.Gaussian(), interp)
+        interp.mean = np.array([flux, sigma, 0.0, 0.0])  # flux, sigma, g1, g2
+        piffResult = piff.SimplePSF(piff.Gaussian(fit_flux=True), interp)
         piffResult.wcs = {0: galsim.PixelScale(1.0)}
         piffResult.pointing = None
         piffResult.stars = []
         return PiffPsf(size, size, piffResult)
 
     def getCentroid(self, image):
-        """Calculate the centroid of an image"""
+        """Calculate the centroid of an image."""
         bbox = image.getBBox()
         xx = np.arange(bbox.getMinX(), bbox.getMaxX() + 1)
         yy = np.arange(bbox.getMinY(), bbox.getMaxY() + 1)
@@ -723,32 +725,46 @@ class PiffPsfCenteringTestCase(lsst.utils.tests.TestCase):
         return np.sum(image.array.sum(axis=0)*xx)/total, np.sum(image.array.sum(axis=1)*yy)/total
 
     def testCentering(self):
-        """Images are centered on the position, including at half-integers
-
-        For an odd size, half-integer positions were previously offset by one
-        pixel; for an even size, positions with a fractional part below one
-        half were offset (DM-57340).
+        """Test that PSF image bounding boxes match base-class expectations
+        and are actually centered where they should be.
         """
-        offsets = (0.0, 0.2, 0.5, 0.7, 0.4999)
-        for size in (25, 24):
+        offsets = (0.0, 0.2, 0.5, 0.7, 0.4999, 0.5001)
+        with self.subTest(size=24):
+            with self.assertRaises(ValueError):
+                self.makePiffPsf(24)
+        with self.subTest(size=-25):
+            with self.assertRaises(ValueError):
+                self.makePiffPsf(-25)
+        for size in (25, 31):
             psf = self.makePiffPsf(size)
             for dx in offsets:
                 for dy in offsets:
                     position = geom.Point2D(1000.0 + dx, 2000.0 + dy)
                     with self.subTest(size=size, dx=dx, dy=dy):
                         image = psf.computeImage(position)
+                        self.assertEqual(image.getBBox(), psf.computeImageBBox(position))
                         xCentroid, yCentroid = self.getCentroid(image)
                         self.assertFloatsAlmostEqual(xCentroid, position.getX(), atol=1.0e-4)
                         self.assertFloatsAlmostEqual(yCentroid, position.getY(), atol=1.0e-4)
                         self.assertEqual(image.getDimensions(), geom.Extent2I(size, size))
-                        self.assertEqual(psf.computeImageBBox(position), image.getBBox())
-                        if size % 2 == 1:
-                            # The kernel image is centered on the origin
-                            # (for an even size, it's between pixels).
-                            kernelImage = psf.computeKernelImage(position)
-                            xCentroid, yCentroid = self.getCentroid(kernelImage)
-                            self.assertFloatsAlmostEqual(xCentroid, 0.0, atol=1.0e-4)
-                            self.assertFloatsAlmostEqual(yCentroid, 0.0, atol=1.0e-4)
+                        kernelImage = psf.computeKernelImage(position)
+                        self.assertFloatsAlmostEqual(kernelImage.array.sum(), 1.0, rtol=1.0e-12)
+                        self.assertEqual(kernelImage.getBBox(), psf.computeKernelBBox(position))
+                        xCentroid, yCentroid = self.getCentroid(kernelImage)
+                        self.assertFloatsAlmostEqual(xCentroid, 0.0, atol=1.0e-4)
+                        self.assertFloatsAlmostEqual(yCentroid, 0.0, atol=1.0e-4)
+
+    def testRejectsUnusableTotalFlux(self):
+        """Test that PSF images that can't be normalized raise."""
+        position = geom.Point2D(100.0, 200.0)
+        for flux in (0.0, -1.0, np.inf):
+            psf = self.makePiffPsf(25, flux=flux)
+            for compute in (psf.computeKernelImage, psf.computeImage):
+                with (
+                    self.subTest(flux=flux, method=compute.__name__),
+                    self.assertRaisesRegex(afwDetection.InvalidPsfError, "total flux"),
+                ):
+                    compute(position)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
