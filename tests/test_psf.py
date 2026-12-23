@@ -969,11 +969,24 @@ class SpatialModelPsfTestCase(lsst.utils.tests.TestCase):
         from lsst.afw.cameraGeom.testUtils import DetectorWrapper
         from lsst.meas.extensions.piff.piffPsf import PiffPsf, makePixelFrameImage
 
-        # Two detectors, the second one offset by 50 mm in the focal plane.
-        det0 = DetectorWrapper(name="det0", id=0).detector
+        # Two detectors of one camera, the second one offset by 50 mm in the
+        # focal plane.  The camera of DetectorWrapper has no FIELD_ANGLE
+        # frame, which useCoordinates='field' needs, so the camera builder is
+        # given the focal plane to field angle transform (same plate scale and
+        # radial distortion as the DetectorWrapper defaults).
+        plateScaleRad = geom.arcsecToRad(20.0)
+        fieldToFocalPlane = afwGeom.makeRadialTransform(
+            [0.0, 1.0/plateScaleRad, 0.0, 0.925/plateScaleRad]
+        )
+        cameraBuilder = cameraGeom.Camera.Builder("CameraForFocalPlaneFit")
+        cameraBuilder.setTransformFromFocalPlaneTo(
+            cameraGeom.FIELD_ANGLE, fieldToFocalPlane.inverted()
+        )
+        det0 = DetectorWrapper(name="det0", id=0, cameraBuilder=cameraBuilder).detector
         det1 = DetectorWrapper(
             name="det1", id=1,
             orientation=cameraGeom.Orientation(fpPosition=geom.Point2D(50., 0.)),
+            cameraBuilder=cameraBuilder,
         ).detector
         exposure0 = self.exposure
         exposure0.setDetector(det0)
@@ -981,14 +994,12 @@ class SpatialModelPsfTestCase(lsst.utils.tests.TestCase):
         exposure0.setFilter(afwImage.FilterLabel(band="r", physical="r_test"))
         exposure1 = afwImage.ExposureF(exposure0, deep=True)
         exposure1.setDetector(det1)
-
-        stars = self.starSelector.run(self.catalog, exposure=exposure0)
-        cat0 = stars.sourceCat
-        # Source ids must be unique across the detectors of a visit.
-        cat1 = cat0.copy(deep=True)
-        cat1['id'] = cat1['id'] + 100000
-        cands0 = self.makePsfCandidates.run(cat0, exposure=exposure0).psfCandidates
-        cands1 = self.makePsfCandidates.run(cat1, exposure=exposure1).psfCandidates
+        # The second detector sees the mirror image (in x) of the first one:
+        # the same stars with a different PSF, so the two detectors do not
+        # encode to the same latents, while their chisq stay alike (the
+        # outlier rejection compares each star to the chisq of all of them).
+        for plane in ("image", "mask", "variance"):
+            getattr(exposure1, plane).array[:] = getattr(exposure0, plane).array[:, ::-1]
 
         with lsst.utils.tests.getTempFilePath(".pth") as modelFile, \
                 tempfile.TemporaryDirectory() as trainingSetLocation:
@@ -1014,6 +1025,16 @@ class SpatialModelPsfTestCase(lsst.utils.tests.TestCase):
                 trainingSetLocation=trainingSetLocation,
             )
             determiner = self.psfDeterminer
+
+            # (setupDeterminer makes the star selector and the candidate maker.)
+            stars = self.starSelector.run(self.catalog, exposure=exposure0)
+            cat0 = stars.sourceCat
+            # Source ids must be unique across the detectors of a visit.
+            cat1 = cat0.copy(deep=True)
+            cat1['id'] = cat1['id'] + 100000
+            cat1['base_SdssCentroid_x'] = exposure1.getWidth() - 1 - cat1['base_SdssCentroid_x']
+            cands0 = self.makePsfCandidates.run(cat0, exposure=exposure0).psfCandidates
+            cands1 = self.makePsfCandidates.run(cat1, exposure=exposure1).psfCandidates
 
             s0 = determiner.makePiffStars(exposure0, cands0, chipnum=0)
             s1 = determiner.makePiffStars(exposure1, cands1, chipnum=1)
