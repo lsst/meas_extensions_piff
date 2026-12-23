@@ -19,9 +19,10 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-__all__ = ["PiffPsf"]
+__all__ = ["PiffPsf", "isPixelNativeModel", "makePixelFrameImage"]
 
 import pickle
+import galsim
 import piff
 from packaging.version import Version
 import numpy as np
@@ -32,19 +33,90 @@ from lsst.geom import Box2I, Point2I, Extent2I, Point2D
 import logging
 
 
+def isPixelNativeModel(model):
+    """Whether a Piff model renders its PSF in the pixel frame of the star,
+    independently of the star WCS.
+
+    This is the case of the AIPSF model, whose network encodes and decodes raw
+    pixel stamps.  Images of such a model must be drawn in a pixel-scale
+    frame rather than through the (possibly rotated or distorted) WCS used
+    for the interpolation coordinates.
+
+    Parameters
+    ----------
+    model : `piff.Model`
+        The Piff model.
+
+    Returns
+    -------
+    pixelNative : `bool`
+        Whether the model is pixel-native.
+    """
+    return hasattr(piff, "AIPSF") and isinstance(model, piff.AIPSF)
+
+
+def makePixelFrameImage(piffResult, x, y, stampSize):
+    """Make the GalSim image on which to draw a pixel-native Piff PSF.
+
+    The image has a plain pixel-scale WCS (the model pixel scale) and is
+    centered on the nearest pixel to (x, y), following the Piff convention
+    for the automatically created images of `piff.PSF.draw`.
+
+    Parameters
+    ----------
+    piffResult : `piff.PSF`
+        The fitted Piff PSF.
+    x, y : `float`
+        The position of the PSF in the original image coordinates.
+    stampSize : `int`
+        The size of the image.
+
+    Returns
+    -------
+    image : `galsim.Image` or `None`
+        The image to pass to `piff.PSF.draw`, or `None` if the model is not
+        pixel-native (in which case Piff builds the image itself, with the
+        chip WCS).
+    """
+    if not isPixelNativeModel(piffResult.model):
+        return None
+    image = galsim.Image(stampSize, stampSize, dtype=float,
+                         wcs=galsim.PixelScale(piffResult.model.scale))
+    xcen = int(np.ceil(x - (0.5 if stampSize % 2 == 1 else 0)))
+    ycen = int(np.ceil(y - (0.5 if stampSize % 2 == 1 else 0)))
+    image.setCenter(xcen, ycen)
+    return image
+
+
 class PiffPsf(ImagePsf):
+    """A PSF backed by a fitted Piff PSF.
+
+    Parameters
+    ----------
+    width, height : `int`
+        The size of the PSF images (must be equal).
+    piffResult : `piff.PSF`
+        The fitted Piff PSF.  Its ``wcs`` dict must have a single entry, unless
+        ``chipnum`` is given.
+    log : `logging.Logger`, optional
+        Logger.
+    chipnum : `int`, optional
+        The chipnum (key of ``piffResult.wcs``) of the detector this PSF
+        belongs to, for a Piff result that knows several detectors.
+    """
     _factory = StorableHelperFactory(
         "lsst.meas.extensions.piff.piffPsf",
         "PiffPsf"
     )
 
-    def __init__(self, width, height, piffResult, log=None):
+    def __init__(self, width, height, piffResult, log=None, chipnum=None):
         assert width == height
         ImagePsf.__init__(self)
         self.width = width
         self.height = height
         self.dimensions = Extent2I(width, height)
         self._piffResult = piffResult
+        self._chipnum = chipnum
         self._averagePosition = None
         self._averageColor = None
         self.log = log or logging.getLogger(__name__)
@@ -65,6 +137,10 @@ class PiffPsf(ImagePsf):
     def piffResult(self):
         return self._piffResult
 
+    @property
+    def chipnum(self):
+        return self._chipnum
+
     # Storable overrides
 
     def isPersistable(self):
@@ -77,11 +153,15 @@ class PiffPsf(ImagePsf):
         return "lsst.meas.extensions.piff.piffPsf"
 
     def _write(self):
-        return pickle.dumps((self.width, self.height, self._piffResult))
+        if self._chipnum is None:
+            return pickle.dumps((self.width, self.height, self._piffResult))
+        return pickle.dumps((self.width, self.height, self._piffResult, self._chipnum))
 
     @staticmethod
     def _read(pkl):
-        width, height, piffResult = pickle.loads(pkl)
+        unpickled = pickle.loads(pkl)
+        width, height, piffResult = unpickled[:3]
+        chipnum = unpickled[3] if len(unpickled) > 3 else None
         # We need to do surgery on pickles created with earlier versions of
         # piff when using piff version 1.4 or later.
         if Version(piff.version) >= Version("1.4"):
@@ -94,16 +174,16 @@ class PiffPsf(ImagePsf):
             piffResult.model._maxk = 0
         if not hasattr(piffResult.model, "_stepk"):
             piffResult.model._stepk = 0
-        return PiffPsf(width, height, piffResult)
+        return PiffPsf(width, height, piffResult, chipnum=chipnum)
 
     # ImagePsf overrides
 
     def __deepcopy__(self, meta=None):
-        return PiffPsf(self.width, self.height, self._piffResult)
+        return PiffPsf(self.width, self.height, self._piffResult, chipnum=self._chipnum)
 
     def resized(self, width, height):
         assert width == height
-        return PiffPsf(width, height, self._piffResult)
+        return PiffPsf(width, height, self._piffResult, chipnum=self._chipnum)
 
     def _doComputeImage(self, position, color):
         return self._doImage(position, center=None, color=color)
@@ -116,10 +196,20 @@ class PiffPsf(ImagePsf):
 
     def getAveragePosition(self):
         if self._averagePosition is None:
-            x = np.mean([s.image_pos.x for s in self._piffResult.stars
-                         if not s.is_flagged and not s.is_reserve])
-            y = np.mean([s.image_pos.y for s in self._piffResult.stars
-                         if not s.is_flagged and not s.is_reserve])
+            usedStars = [s for s in self._piffResult.stars
+                         if not s.is_flagged and not s.is_reserve]
+            if len(usedStars) > 0:
+                x = np.mean([s.image_pos.x for s in usedStars])
+                y = np.mean([s.image_pos.y for s in usedStars])
+            else:
+                # A detector of a multi-detector fit may have no star of its
+                # own; the PSF is still defined there, so use the center of
+                # the frozen interpolation grid if there is one.
+                center = getattr(self._piffResult.interp, "center", None)
+                if center is not None:
+                    x, y = center
+                else:
+                    x, y = np.nan, np.nan
             self._averagePosition = Point2D(x, y)
         return self._averagePosition
 
@@ -156,8 +246,12 @@ class PiffPsf(ImagePsf):
                 kwargs = {'colorValue': color.getColorValue()}
         else:
             kwargs = {}
+        # Pixel-native models (AIPSF) are drawn in the pixel frame: the chip
+        # WCS is only used by Piff for the interpolation coordinates.
+        image = makePixelFrameImage(self._piffResult, position.x, position.y, self.width)
         gsimg = self._piffResult.draw(
-            position.x, position.y, stamp_size=self.width, center=center, **kwargs,
+            position.x, position.y, stamp_size=self.width, center=center,
+            chipnum=self._chipnum, image=image, **kwargs,
         )
         bbox = self._doBBox(position, center)
         img = Image(bbox, dtype=np.float64)

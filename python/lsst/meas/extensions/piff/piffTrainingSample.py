@@ -31,6 +31,8 @@ from lsst.geom import Point2D
 import lsst.pex.config as pexConfig
 import lsst.pipe.base as pipeBase
 
+from .piffPsf import makePixelFrameImage
+
 
 class PiffTrainingSampleConfig(pexConfig.Config):
     trainingSetLocation = pexConfig.Field[str](
@@ -93,7 +95,7 @@ class PiffTrainingSampleTask(pipeBase.Task):
     ConfigClass = PiffTrainingSampleConfig
     _DefaultName = "piffTrainingSample"
 
-    def run(self, piffResult, exposure, drawSize):
+    def run(self, piffResult, exposure, drawSize, chipnum=None):
         """Extract the training sample from a Piff fit and write it to disk.
 
         Parameters
@@ -107,6 +109,10 @@ class PiffTrainingSampleTask(pipeBase.Task):
             identifiers.
         drawSize : `int`
             Stamp size (pixels) with which to draw the PSF model predictions.
+        chipnum : `int`, optional
+            For a multi-detector fit, the chipnum of ``exposure``: only the
+            stars with this 'chipnum' property are written, and the PSF model
+            is drawn with the WCS of this chip.
 
         Returns
         -------
@@ -128,6 +134,8 @@ class PiffTrainingSampleTask(pipeBase.Task):
         goodStars = []
         for star in piffResult.stars:
             if star.is_flagged or star.is_reserve:
+                continue
+            if chipnum is not None and star.data.properties.get('chipnum') != chipnum:
                 continue
 
             sumStar = np.sum(star.data.image.array)
@@ -156,7 +164,10 @@ class PiffTrainingSampleTask(pipeBase.Task):
         trainingSample = {}
         for star, sumStar in goodStars:
             starId = f"{visitId}_{detectorId}_{bandId}_{star.data.properties['starId']}"
-            starPiff = piffResult.draw(star.x, star.y, stamp_size=drawSize, center=None)
+            # Pixel-native models (AIPSF) are drawn in the pixel frame.
+            image = makePixelFrameImage(piffResult, star.x, star.y, drawSize)
+            starPiff = piffResult.draw(star.x, star.y, stamp_size=drawSize, center=None,
+                                       chipnum=chipnum, image=image)
             focalPoint = pixelsToFocal.applyForward(Point2D(star.x, star.y))
 
             trainingSample[starId] = {

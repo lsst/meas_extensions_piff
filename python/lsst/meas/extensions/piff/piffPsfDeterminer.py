@@ -31,10 +31,11 @@ import yaml
 import lsst.utils.logging
 from lsst.afw.cameraGeom import PIXELS, FIELD_ANGLE
 import lsst.pex.config as pexConfig
+import lsst.pipe.base as pipeBase
 import lsst.meas.algorithms as measAlg
 from lsst.meas.algorithms.psfDeterminer import BasePsfDeterminerTask
 from lsst.pipe.base import AlgorithmError
-from .piffPsf import PiffPsf
+from .piffPsf import PiffPsf, isPixelNativeModel
 from .piffTrainingSample import PiffTrainingSampleTask
 from .wcs_wrapper import CelestialWcsWrapper, UVWcsWrapper
 
@@ -82,7 +83,7 @@ class PiffTooFewGoodStarsError(AlgorithmError):
         Number of good stars used for PSF determination.
     poly_ndim : `int`
         Number of dependency parameters (dimensions) used in
-        polynomial fitting.
+        polynomial fitting (0 for a non-polynomial interpolation).
     minimum_dof : `int`
         Minimum number of degree of freedom to do the fit.
     """
@@ -140,6 +141,150 @@ class PiffPsfDeterminerConfig(BasePsfDeterminerTask.ConfigClass):
                        "background by the stamp sum (a = sum(data) - Npix*b).",
         ),
         default="free",
+    )
+    aipsfLatentErrors = pexConfig.ChoiceField[str](
+        doc="How the AIPSF model estimates the uncertainties of the latent "
+        "parameters, which the Gaussian process latent interpolation uses as "
+        "per-star errors. Only used if modelType is 'aipsf'.",
+        allowed=dict(
+            jacobian="Propagate the pixel noise of the stamp (from its weight map) "
+                     "through the encoder to first order.",
+            none="Do not estimate them; gpWhiteNoise is then the only noise term "
+                 "of the Gaussian process.",
+        ),
+        default="jacobian",
+    )
+    latentInterp = pexConfig.ChoiceField[str](
+        doc="Spatial interpolation of the AIPSF latent space. Only used if "
+        "modelType is 'aipsf'; ignored if piffPsfConfigYaml is set.",
+        allowed=dict(
+            polynomial="Piff Polynomial interpolation of order spatialOrder "
+                       "(regresses against the star (u, v) positions).",
+            gp="Piff Gaussian process interpolation (GPInterp) of the latent "
+               "space, configured by the gp* fields. With "
+               "useCoordinates='field' this can be fit over the full focal "
+               "plane at once (see PiffPsfDeterminerTask.fitPiffStars).",
+        ),
+        default="polynomial",
+    )
+    gpOptimizer = pexConfig.ChoiceField[str](
+        doc="Kernel determination method of the Gaussian process latent "
+        "interpolation. Only used if latentInterp is 'gp'.",
+        allowed={
+            "empirical-2pcf": "Use the measured 2-point correlation function "
+                              "directly as the kernel, with no hyperparameter "
+                              "fit (TURBO-GP, RTN-129). Needs enough stars to "
+                              "measure a 2-point correlation function (a full "
+                              "focal plane rather than a single detector).",
+            "anisotropic": "Fit the hyperparameters of gpKernel on the measured "
+                           "anisotropic 2-point correlation function.",
+            "isotropic": "Fit the hyperparameters of gpKernel on the measured "
+                         "isotropic 2-point correlation function.",
+            "likelihood": "Fit the hyperparameters of gpKernel by maximum "
+                          "likelihood.",
+            "none": "Use gpKernel as is, without any hyperparameter fit.",
+        },
+        default="empirical-2pcf",
+    )
+    gpKernel = pexConfig.Field[str](
+        doc="Kernel of the Gaussian process latent interpolation, as a string "
+        "evaluated by treegp (e.g. 'RBF(600.)', with the correlation length in "
+        "the units of the interpolation coordinates). Only used if latentInterp "
+        "is 'gp' and gpOptimizer is not 'empirical-2pcf' (which builds its own "
+        "kernel); the Piff default (RBF(1)) is used if not set.",
+        default=None,
+        optional=True,
+    )
+    gpWhiteNoise = pexConfig.Field[float](
+        doc="Additional uncorrelated noise (sigma, in latent units) added in "
+        "quadrature to the latent uncertainties in the Gaussian process latent "
+        "interpolation. It is the only noise term if aipsfLatentErrors is "
+        "'none', and otherwise a floor for the model error of the encoder. "
+        "Only used if latentInterp is 'gp'.",
+        default=0.0,
+    )
+    gpMaxSep = pexConfig.Field[float](
+        doc="Maximum separation between pairs in the 2-point correlation "
+        "function of the latent parameters, in the units of the interpolation "
+        "coordinates (pixels for useCoordinates='pixel', arcsec otherwise). For "
+        "gpOptimizer='empirical-2pcf' this is also the half width of the "
+        "2-point correlation function grid used as the kernel. If not set, "
+        "treegp picks it from the extent of the stars. Only used if "
+        "latentInterp is 'gp'.",
+        default=None,
+        optional=True,
+    )
+    gpPixelSize = pexConfig.Field[float](
+        doc="Pixel size of the 2-point correlation function grid used as the "
+        "kernel, in the units of the interpolation coordinates. If not set, "
+        "treegp picks it from the star density. Only used if latentInterp is "
+        "'gp' and gpOptimizer is 'empirical-2pcf'.",
+        default=None,
+        optional=True,
+    )
+    gpPowerThreshold = pexConfig.Field[float](
+        doc="Signal-to-noise threshold below which Fourier modes of the measured "
+        "2-point correlation function are set to zero. Only used if latentInterp "
+        "is 'gp' and gpOptimizer is 'empirical-2pcf'.",
+        default=2.5,
+    )
+    gpApodize = pexConfig.Field[bool](
+        doc="Whether to apodize the measured 2-point correlation function before "
+        "taking its Fourier transform. Only used if latentInterp is 'gp' and "
+        "gpOptimizer is 'empirical-2pcf'.",
+        default=True,
+    )
+    gpApodWindow = pexConfig.ChoiceField[str](
+        doc="Apodization window function. Only used if latentInterp is 'gp' and "
+        "gpOptimizer is 'empirical-2pcf'.",
+        allowed={
+            "hann": "Hann window; gentler taper at the price of more spectral leakage.",
+            "blackman-harris": "Blackman-Harris window, as used in Gomes et al. 2025.",
+        },
+        default="hann",
+    )
+    gpApodRadius = pexConfig.Field[float](
+        doc="Separation where the apodization window reaches zero, in the units "
+        "of the interpolation coordinates. If not set, the window reaches zero "
+        "at gpMaxSep. Only used if latentInterp is 'gp' and gpOptimizer is "
+        "'empirical-2pcf'.",
+        default=None,
+        optional=True,
+    )
+    gpApodAnisotropy = pexConfig.ChoiceField[str](
+        doc="Anisotropy of the apodization window. Only used if latentInterp is "
+        "'gp' and gpOptimizer is 'empirical-2pcf'.",
+        allowed={
+            "auto": "Measure the anisotropy of the 2-point correlation function "
+                    "with adaptive weighted second moments and use a matched "
+                    "elliptical window.",
+            "none": "Isotropic apodization window.",
+        },
+        default="auto",
+    )
+    gpApodGScale = pexConfig.Field[float](
+        doc="Factor multiplying the measured anisotropy of the apodization window "
+        "when gpApodAnisotropy is 'auto'. Only used if latentInterp is 'gp' and "
+        "gpOptimizer is 'empirical-2pcf'.",
+        default=1.0,
+    )
+    gpMinStars = pexConfig.Field[int](
+        doc="Minimum number of good stars required for the Gaussian process "
+        "latent interpolation (there is no lower-order fallback for it). Only "
+        "used if latentInterp is 'gp'.",
+        default=20,
+    )
+    detectorGridSpacing = pexConfig.Field[int](
+        doc="Spacing in pixels of the grid on which a multi-detector PSF fit is "
+        "frozen to build the PSF object of each detector (see "
+        "PiffPsfDeterminerTask.makePiffPsf). The PSF parameters are "
+        "interpolated bilinearly between the grid nodes.",
+        default=256,
+    )
+    detectorGridMargin = pexConfig.Field[int](
+        doc="Margin in pixels by which the frozen per-detector grid extends "
+        "beyond the detector bounding box.",
+        default=256,
     )
     spatialOrderPerBand = pexConfig.DictField(
         doc="Per-band spatial order for PSF kernel creation. "
@@ -243,7 +388,9 @@ class PiffPsfDeterminerConfig(BasePsfDeterminerTask.ConfigClass):
         default=False
     )
     useCoordinates = pexConfig.ChoiceField[str](
-        doc="Which spatial coordinates to regress against in PSF modeling.",
+        doc="Which spatial coordinates to regress against in PSF modeling. "
+        "'field' is the only choice usable for a multi-detector (full focal "
+        "plane) fit, since the field angles of all detectors share one frame.",
         allowed=dict(
             pixel='Regress against pixel coordinates',
             field='Regress against field angles',
@@ -313,6 +460,19 @@ class PiffPsfDeterminerConfig(BasePsfDeterminerTask.ConfigClass):
                        )
                 raise pexConfig.FieldValidationError(self.__class__.modelSize, self, msg)
 
+        if self.piffPsfConfigYaml is None:
+            if self.latentInterp == "gp" and self.modelType != "aipsf":
+                raise pexConfig.FieldValidationError(
+                    self.__class__.latentInterp, self,
+                    "latentInterp 'gp' is only available with modelType 'aipsf' (the PixelGrid "
+                    "model uses the BasisPolynomial interpolation).")
+            if (self.latentInterp == "gp" and self.gpOptimizer == "empirical-2pcf"
+                    and self.gpKernel is not None):
+                raise pexConfig.FieldValidationError(
+                    self.__class__.gpKernel, self,
+                    "gpKernel must not be set with gpOptimizer 'empirical-2pcf', which builds "
+                    "its own kernel from the measured 2-point correlation function.")
+
         if self.modelType == "aipsf" and self.piffPsfConfigYaml is None:
             if not self.aipsfModelFile:
                 raise pexConfig.FieldValidationError(
@@ -333,21 +493,20 @@ class PiffPsfDeterminerConfig(BasePsfDeterminerTask.ConfigClass):
                 raise pexConfig.FieldValidationError(
                     self.__class__.useColor, self,
                     "useColor is not supported with modelType 'aipsf': color enters the "
-                    "PSF model as an extra interpolation axis, but the Polynomial "
-                    "interpolation used for the AIPSF latent space only regresses "
+                    "PSF model as an extra interpolation axis, but the Polynomial and GP "
+                    "interpolations used for the AIPSF latent space only regress "
                     "against (u, v).  (BasisPolynomial, which supports extra keys, "
                     "requires the basis-model chisq machinery that AIPSF does not "
                     "have.)  Latent interpolators that regress against color (e.g. "
                     "KNN/GP with color keys) are future work.")
-            if self.useCoordinates != "pixel":
+            if self.useCoordinates == "sky":
                 raise pexConfig.FieldValidationError(
                     self.__class__.useCoordinates, self,
-                    "Only useCoordinates 'pixel' is supported with modelType 'aipsf': "
-                    "the autoencoder encodes and decodes raw pixel stamps at a fixed "
-                    "pixel scale, and drawing the decoded stamp through a field or sky "
-                    "WCS would rotate/rescale the model relative to the stamps it was "
-                    "encoded from.  Resampling stamps into the interpolation frame is "
-                    "future work.")
+                    "useCoordinates 'sky' is not supported with modelType 'aipsf': the "
+                    "autoencoder encodes and decodes raw pixel stamps, and the PSF images "
+                    "are drawn in the pixel frame.  Use 'pixel' (single detector) or "
+                    "'field' (single or multiple detectors) for the interpolation "
+                    "coordinates.")
 
 
 def getGoodPixels(maskedImage, zeroWeightMaskBits):
@@ -488,6 +647,13 @@ def _computeWeightAlternative(maskedImage, maxSNR):
 
 class PiffPsfDeterminerTask(BasePsfDeterminerTask):
     """A measurePsfTask PSF estimator using Piff as the implementation.
+
+    Besides the standard single-exposure `determinePsf` entry point, the fit
+    is available in three steps so that a single Piff model can be fit over
+    several detectors of a visit at once (full focal plane fit, with
+    ``useCoordinates='field'``): `makePiffStars` builds the Piff stars of each
+    detector, `fitPiffStars` fits one model to all of them, and `makePiffPsf`
+    builds the PSF object of each detector from the fit.
     """
     ConfigClass = PiffPsfDeterminerConfig
     _DefaultName = "psfDeterminer.Piff"
@@ -532,6 +698,87 @@ class PiffPsfDeterminerTask(BasePsfDeterminerTask):
         psfCellSet : `None`
            Unused by this PsfDeterminer.
         """
+        starStruct = self.makePiffStars(exposure, psfCandidateList)
+
+        # The following is mostly accommodating unittests that don't have
+        # the filter attribute set on the mock exposure.
+        if hasattr(exposure.filter, "bandLabel"):
+            band = exposure.filter.bandLabel
+        else:
+            band = None
+
+        piffResult = self.fitPiffStars(
+            starStruct.stars, {0: starStruct.wcs}, starStruct.pointing, starStruct.scale,
+            band=band, metadata=metadata,
+        )
+
+        if flagKey:
+            usedStarIds = self.getUsedStarIds(piffResult)
+            for candidate in psfCandidateList:
+                source = candidate.getSource()
+                starId = source.getId()
+                if starId in usedStarIds:
+                    source.set(flagKey, True)
+
+        psf = self.makePiffPsf(piffResult, starStruct.drawSize, exposure=exposure)
+
+        return psf, None
+
+    @staticmethod
+    def getUsedStarIds(piffResult):
+        """Return the source ids of the stars used in a Piff fit (neither
+        flagged nor reserved).
+
+        Parameters
+        ----------
+        piffResult : `piff.PSF`
+            The fitted Piff PSF.
+
+        Returns
+        -------
+        usedStarIds : `set` [`int`]
+            The 'starId' property of the used stars.
+        """
+        usedStars = [s for s in piffResult.stars if not s.is_flagged and not s.is_reserve]
+        usedStarIds = {s.data.properties['starId'] for s in usedStars}
+        assert len(usedStarIds) == len(usedStars), "Star IDs are not unique"
+        return usedStarIds
+
+    def makePiffStars(self, exposure, psfCandidateList, chipnum=None):
+        """Build the Piff stars of one exposure from its PSF candidates.
+
+        Parameters
+        ----------
+        exposure : `lsst.afw.image.Exposure`
+           Exposure containing the PSF candidates.
+        psfCandidateList : `list` of `lsst.meas.algorithms.PsfCandidate`
+           A sequence of PSF candidates typically obtained by detecting sources
+           and then running them through a star selector.
+        chipnum : `int`, optional
+            Identifier of this exposure (typically the detector id) in a
+            multi-detector fit, stored as the 'chipnum' property of the stars.
+            Leave unset for a single-exposure fit.
+
+        Returns
+        -------
+        result : `lsst.pipe.base.Struct`
+            Struct with components:
+
+            ``stars`` : `list` [`piff.Star`]
+                The Piff stars (with their stamps, weights, and the
+                'starId'/'colorValue'/'colorType' properties).
+            ``wcs`` : `galsim.BaseWCS`
+                The GalSim WCS of the exposure in the configured
+                ``useCoordinates`` frame.
+            ``pointing`` : `galsim.CelestialCoord` or `None`
+                The pointing (only for ``useCoordinates='sky'``).
+            ``scale`` : `float`
+                The pixel scale of the exposure in arcsec.
+            ``stampSize`` : `int`
+                The stamp size used.
+            ``drawSize`` : `int`
+                The size of the PSF images drawn from the model.
+        """
         psfCandidateList = self.downsampleCandidates(psfCandidateList)
 
         if self.config.stampSize:
@@ -551,7 +798,6 @@ class PiffPsfDeterminerTask(BasePsfDeterminerTask):
                 pix_to_field = detector.getTransform(PIXELS, FIELD_ANGLE)
                 gswcs = UVWcsWrapper(pix_to_field)
                 pointing = None
-                keys = ['u', 'v']
 
             case 'sky':
                 gswcs = CelestialWcsWrapper(exposure.getWcs())
@@ -562,12 +808,10 @@ class PiffPsfDeterminerTask(BasePsfDeterminerTask):
                     ra*galsim.degrees,
                     dec*galsim.degrees
                 )
-                keys = ['u', 'v']
 
             case 'pixel':
                 gswcs = galsim.PixelScale(scale)
                 pointing = None
-                keys = ['x', 'y']
 
         stars = []
         for candidate in psfCandidateList:
@@ -592,11 +836,18 @@ class PiffPsfDeterminerTask(BasePsfDeterminerTask):
             starId = source.getId()
             image_pos = galsim.PositionD(source.getX(), source.getY())
 
+            properties = {}
+            property_types = {}
+            if chipnum is not None:
+                properties['chipnum'] = int(chipnum)
+                property_types['chipnum'] = int
             data = piff.StarData(
                 gsImage,
                 image_pos,
                 weight=gsWeight,
-                pointing=pointing
+                pointing=pointing,
+                properties=properties,
+                property_types=property_types,
             )
             star = piff.Star(data, None)
             star.data.properties['starId'] = starId
@@ -604,12 +855,88 @@ class PiffPsfDeterminerTask(BasePsfDeterminerTask):
             star.data.properties['colorType'] = candidate.getPsfColorType()
             stars.append(star)
 
-        # The following is mostly accommodating unittests that don't have
-        # the filter attribute set on the mock exposure.
-        if hasattr(exposure.filter, "bandLabel"):
-            band = exposure.filter.bandLabel
+        if self.config.modelType == "aipsf":
+            # The AIPSF decoder always produces stamps of the network grid size,
+            # which validate() constrains to equal the stamp size.
+            drawSize = stampSize
         else:
-            band = None
+            drawSize = 2*np.floor(0.5*stampSize/self.config.samplingSize) + 1
+
+        return pipeBase.Struct(
+            stars=stars,
+            wcs=gswcs,
+            pointing=pointing,
+            scale=scale,
+            stampSize=stampSize,
+            drawSize=drawSize,
+        )
+
+    def _makeGpInterpConfig(self):
+        """Build the Piff config dict of the Gaussian process latent
+        interpolation from the gp* config fields.
+
+        Returns
+        -------
+        interp : `dict`
+            The Piff ``interp`` config dict.
+        """
+        interp = {
+            'type': 'GP',
+            'keys': ['u', 'v'],
+            'optimizer': self.config.gpOptimizer,
+            'white_noise': self.config.gpWhiteNoise,
+            'normalize': True,
+        }
+        if self.config.gpMaxSep is not None:
+            interp['max_sep'] = self.config.gpMaxSep
+        if self.config.gpOptimizer == 'empirical-2pcf':
+            interp.update({
+                'power_threshold': self.config.gpPowerThreshold,
+                'apodize': self.config.gpApodize,
+                'apod_window': self.config.gpApodWindow,
+                'apod_anisotropy': self.config.gpApodAnisotropy,
+                'apod_g_scale': self.config.gpApodGScale,
+            })
+            if self.config.gpPixelSize is not None:
+                interp['pixel_size'] = self.config.gpPixelSize
+            if self.config.gpApodRadius is not None:
+                interp['apod_radius'] = self.config.gpApodRadius
+        elif self.config.gpKernel is not None:
+            interp['kernel'] = self.config.gpKernel
+        return interp
+
+    def fitPiffStars(self, stars, wcs, pointing, scale, band=None, metadata=None):
+        """Fit the Piff PSF model to a list of stars, possibly from several
+        detectors.
+
+        Parameters
+        ----------
+        stars : `list` [`piff.Star`]
+            The Piff stars, as built by `makePiffStars` (from one or several
+            exposures; in the latter case each star carries a 'chipnum'
+            property and ``wcs`` has one entry per chipnum).
+        wcs : `dict` [`int`, `galsim.BaseWCS`]
+            The GalSim WCS of each chipnum.
+        pointing : `galsim.CelestialCoord` or `None`
+            The pointing (only for ``useCoordinates='sky'``).
+        scale : `float`
+            The pixel scale in arcsec used by the PSF model.
+        band : `str`, optional
+            The band, used to select the spatial order.
+        metadata : `lsst.daf.base import PropertyList` or `None`, optional
+           A home for interesting tidbits of information.
+
+        Returns
+        -------
+        piffResult : `piff.PSF`
+            The fitted Piff PSF, with its stars still holding their data (see
+            `makePiffPsf` for the cleanup).
+        """
+        if self.config.useCoordinates == 'pixel':
+            keys = ['x', 'y']
+        else:
+            keys = ['u', 'v']
+
         spatialOrder = self.config.spatialOrderPerBand.get(band, self.config.spatialOrder)
         orders = [spatialOrder] * len(keys)
 
@@ -657,15 +984,19 @@ class PiffPsfDeterminerTask(BasePsfDeterminerTask):
                     'scale': scale,
                     'model_file': self.config.aipsfModelFile,
                     'background_fit_mode': self.config.aipsfBackgroundFitMode,
+                    'latent_errors': self.config.aipsfLatentErrors,
                 }
-                # The AIPSF latent parameters are interpolated with Piff's
-                # Polynomial interpolation, which always regresses against the
-                # star (u, v) positions; it does not support the keys/solver
-                # machinery of BasisPolynomial.
-                interp = {
-                    'type': 'Polynomial',
-                    'order': spatialOrder,
-                }
+                if self.config.latentInterp == 'gp':
+                    interp = self._makeGpInterpConfig()
+                else:
+                    # The AIPSF latent parameters are interpolated with Piff's
+                    # Polynomial interpolation, which always regresses against the
+                    # star (u, v) positions; it does not support the keys/solver
+                    # machinery of BasisPolynomial.
+                    interp = {
+                        'type': 'Polynomial',
+                        'order': spatialOrder,
+                    }
             piffConfig = {
                 'type': 'Simple',
                 'model': model,
@@ -680,101 +1011,215 @@ class PiffPsfDeterminerTask(BasePsfDeterminerTask):
         else:
             piffConfig = yaml.safe_load(self.config.piffPsfConfigYaml)
 
-        def _get_threshold(nth_order):
-            if isinstance(nth_order, list):
-                # right now, nth_order[0] and nth_order[1] are the same.
-                freeParameters = ((nth_order[0] + 1) * (nth_order[0] + 2)) // 2
-                if len(nth_order) == 3:  # when color correction
-                    freeParameters += nth_order[2]
+        def _get_threshold(interpConfig):
+            interpType = interpConfig['type']
+            if interpType in ['BasisPolynomial', 'Polynomial']:
+                nth_order = interpConfig['order']
+                if isinstance(nth_order, list):
+                    # right now, nth_order[0] and nth_order[1] are the same.
+                    freeParameters = ((nth_order[0] + 1) * (nth_order[0] + 2)) // 2
+                    if len(nth_order) == 3:  # when color correction
+                        freeParameters += nth_order[2]
+                else:
+                    # number of free parameter in the polynomial interpolation
+                    freeParameters = ((nth_order + 1) * (nth_order + 2)) // 2
+                return freeParameters
+            elif interpType in ['GP', 'GaussianProcess']:
+                return self.config.gpMinStars
             else:
-                # number of free parameter in the polynomial interpolation
-                freeParameters = ((nth_order + 1) * (nth_order + 2)) // 2
-            return freeParameters
+                return 0
 
         def _zeroth_order(interp_type):
             # BasisPolynomial takes one order per interpolation key;
             # Polynomial takes a single scalar order.
             return [0] * len(keys) if interp_type == 'BasisPolynomial' else 0
 
-        if piffConfig['interp']['type'] in ['BasisPolynomial', 'Polynomial']:
-            threshold = _get_threshold(piffConfig['interp']['order'])
-            if len(stars) < threshold:
-                if self.config.zerothOrderInterpNotEnoughStars:
-                    self.log.warning(
-                        "Only %d stars found, "
-                        "but %d required. Using zeroth order interpolation."%((len(stars), threshold))
-                    )
-                    piffConfig['interp']['order'] = _zeroth_order(piffConfig['interp']['type'])
-                    # No need to do any outlier rejection assume
-                    # PSF to be average of few stars.
-                    piffConfig['max_iter'] = 1
-                else:
-                    raise PiffTooFewGoodStarsError(
-                        num_good_stars=len(stars),
-                        minimum_dof=threshold,
-                        poly_ndim=piffConfig['interp']['order'],
-                    )
+        def _poly_ndim(interpConfig):
+            return interpConfig.get('order', 0)
+
+        isPolynomial = piffConfig['interp']['type'] in ['BasisPolynomial', 'Polynomial']
+        threshold = _get_threshold(piffConfig['interp'])
+        if len(stars) < threshold:
+            if isPolynomial and self.config.zerothOrderInterpNotEnoughStars:
+                self.log.warning(
+                    "Only %d stars found, "
+                    "but %d required. Using zeroth order interpolation."%((len(stars), threshold))
+                )
+                piffConfig['interp']['order'] = _zeroth_order(piffConfig['interp']['type'])
+                # No need to do any outlier rejection assume
+                # PSF to be average of few stars.
+                piffConfig['max_iter'] = 1
+            else:
+                raise PiffTooFewGoodStarsError(
+                    num_good_stars=len(stars),
+                    minimum_dof=threshold,
+                    poly_ndim=_poly_ndim(piffConfig['interp']),
+                )
         self._piffConfig = piffConfig
         piffResult = piff.PSF.process(piffConfig)
-        wcs = {0: gswcs}
+        piffResult.set_context(wcs, pointing)
 
-        piffResult.fit(stars, wcs, pointing, logger=self.piffLogger)
+        piffResult.fit(stars, logger=self.piffLogger)
 
         nUsedStars = len([s for s in piffResult.stars if not s.is_flagged and not s.is_reserve])
 
-        if piffConfig['interp']['type'] in ['BasisPolynomial', 'Polynomial']:
-            threshold = _get_threshold(piffConfig['interp']['order'])
-            if nUsedStars < threshold:
-                if self.config.zerothOrderInterpNotEnoughStars:
-                    self.log.warning(
-                        "Only %d after outlier rejection, "
-                        "but %d required. Using zeroth order interpolation."%((nUsedStars, threshold))
-                    )
-                    piffConfig['interp']['order'] = _zeroth_order(piffConfig['interp']['type'])
-                    # No need to do any outlier rejection assume
-                    # PSF to be average of few stars.
-                    piffConfig['max_iter'] = 1
-                    piffResult.fit(stars, wcs, pointing, logger=self.piffLogger)
-                    nUsedStars = len(stars)
-                else:
-                    raise PiffTooFewGoodStarsError(
-                        num_good_stars=nUsedStars,
-                        minimum_dof=threshold,
-                        poly_ndim=piffConfig['interp']['order'],
-                    )
-
-        if self.config.modelType == "aipsf":
-            # The AIPSF decoder always produces stamps of the network grid size,
-            # which validate() constrains to equal the stamp size.
-            drawSize = stampSize
-        else:
-            drawSize = 2*np.floor(0.5*stampSize/self.config.samplingSize) + 1
-
-        used_image_starId = {s.data.properties['starId'] for s in piffResult.stars
-                             if not s.is_flagged and not s.is_reserve}
-
-        assert len(used_image_starId) == nUsedStars, "Star IDs are not unique"
-
-        if flagKey:
-            for candidate in psfCandidateList:
-                source = candidate.getSource()
-                starId = source.getId()
-                if starId in used_image_starId:
-                    source.set(flagKey, True)
-
-        # This must run before the star data cleanup below, since it needs the
-        # star images.
-        if self.config.writeTrainingSet:
-            self.trainingSample.run(piffResult, exposure, drawSize)
+        threshold = _get_threshold(piffConfig['interp'])
+        if nUsedStars < threshold:
+            if isPolynomial and self.config.zerothOrderInterpNotEnoughStars:
+                self.log.warning(
+                    "Only %d after outlier rejection, "
+                    "but %d required. Using zeroth order interpolation."%((nUsedStars, threshold))
+                )
+                piffConfig['interp']['order'] = _zeroth_order(piffConfig['interp']['type'])
+                # No need to do any outlier rejection assume
+                # PSF to be average of few stars.
+                piffConfig['max_iter'] = 1
+                piffResult = piff.PSF.process(piffConfig)
+                piffResult.set_context(wcs, pointing)
+                piffResult.fit(stars, logger=self.piffLogger)
+                nUsedStars = len(stars)
+            else:
+                raise PiffTooFewGoodStarsError(
+                    num_good_stars=nUsedStars,
+                    minimum_dof=threshold,
+                    poly_ndim=_poly_ndim(piffConfig['interp']),
+                )
 
         if metadata is not None:
+            usedStars = [s for s in piffResult.stars if not s.is_flagged and not s.is_reserve]
             metadata["spatialFitChi2"] = piffResult.chisq
             metadata["numAvailStars"] = len(stars)
             metadata["numGoodStars"] = nUsedStars
-            metadata["avgX"] = np.mean([s.x for s in piffResult.stars
-                                        if not s.is_flagged and not s.is_reserve])
-            metadata["avgY"] = np.mean([s.y for s in piffResult.stars
-                                        if not s.is_flagged and not s.is_reserve])
+            metadata["numChips"] = len(wcs)
+            if len(wcs) == 1:
+                metadata["avgX"] = np.mean([s.x for s in usedStars])
+                metadata["avgY"] = np.mean([s.y for s in usedStars])
+            else:
+                # Pixel positions of different detectors cannot be averaged;
+                # report the average position in the common (u, v) frame.
+                metadata["avgU"] = np.mean([s.data['u'] for s in usedStars])
+                metadata["avgV"] = np.mean([s.data['v'] for s in usedStars])
+
+        return piffResult
+
+    def _freezeDetector(self, piffResult, chipnum, bbox):
+        """Freeze a (multi-detector) Piff fit into a self-contained Piff PSF
+        for one detector.
+
+        The spatial interpolation of the fit is evaluated on a regular grid of
+        pixel positions covering the detector (plus a margin) and installed in
+        a `piff.GridInterp` keyed on the pixel coordinates, so the per-detector
+        PSF object neither carries the full-field interpolation (e.g. a
+        Gaussian process over all the stars of the visit) nor the detector
+        transform, and draws exactly like a single-detector fit.
+
+        Parameters
+        ----------
+        piffResult : `piff.PSF`
+            The fitted Piff PSF (a `piff.SimplePSF`).
+        chipnum : `int`
+            The chipnum of the detector (a key of ``piffResult.wcs``).
+        bbox : `lsst.geom.Box2I`
+            The bounding box of the detector image.
+
+        Returns
+        -------
+        result : `piff.SimplePSF`
+            The per-detector Piff PSF, sharing the model of ``piffResult`` and
+            holding only the stars of this detector.
+        """
+        spacing = self.config.detectorGridSpacing
+        margin = self.config.detectorGridMargin
+        xmin = bbox.getMinX() - margin
+        xmax = bbox.getMaxX() + margin
+        ymin = bbox.getMinY() - margin
+        ymax = bbox.getMaxY() + margin
+        nx = int(np.ceil((xmax - xmin) / spacing)) + 1
+        ny = int(np.ceil((ymax - ymin) / spacing)) + 1
+        xs = np.linspace(xmin, xmax, nx)
+        ys = np.linspace(ymin, ymax, ny)
+
+        chipWcs = piffResult.wcs[chipnum]
+        targets = [
+            piff.Star.makeTarget(
+                x=float(x), y=float(y), wcs=chipWcs, properties={'chipnum': chipnum},
+                pointing=piffResult.pointing, stamp_size=1,
+            )
+            for y in ys for x in xs
+        ]
+        targets = piffResult.interp.interpolateList(targets)
+        values = np.array([t.fit.get_params(piffResult._num) for t in targets])
+        values = values.reshape(ny, nx, -1)
+
+        grid = piff.GridInterp(keys=('x', 'y'), bounds=(xmin, xmax, ymin, ymax), nx=nx, ny=ny)
+        grid.set_node_values(values)
+
+        model = piffResult.model
+        result = piff.SimplePSF(
+            model, grid, outliers=None,
+            chisq_thresh=piffResult.chisq_thresh,
+            min_iter=piffResult.min_iter,
+            max_iter=piffResult.max_iter,
+        )
+        if isPixelNativeModel(model):
+            # The model draws in the pixel frame whatever the WCS, and the
+            # grid is keyed on pixel coordinates, so no detector transform is
+            # needed (nor pickled) in the per-detector PSF.
+            detectorWcs = galsim.PixelScale(model.scale)
+        else:
+            detectorWcs = chipWcs
+        result.set_context({chipnum: detectorWcs})
+        result.pointing = piffResult.pointing
+        for attr in ('chisq', 'last_delta_chisq', 'dof', 'nremoved', 'niter'):
+            setattr(result, attr, getattr(piffResult, attr))
+        result.stars = [s for s in piffResult.stars
+                        if s.data.properties.get('chipnum') == chipnum]
+        return result
+
+    def makePiffPsf(self, piffResult, drawSize, chipnum=None, bbox=None, exposure=None):
+        """Build the PSF object of one detector from a Piff fit.
+
+        For a single-detector fit (``chipnum`` not set) the fit is wrapped as
+        is.  For a multi-detector fit, the fit is frozen for the detector
+        ``chipnum`` (see `_freezeDetector`).  In both cases the large data
+        objects (star images, weights, ...) are removed from the stars of the
+        returned PSF unless ``debugStarData`` is set, so this must be the last
+        use of the star data of this detector.
+
+        Parameters
+        ----------
+        piffResult : `piff.PSF`
+            The fitted Piff PSF, from `fitPiffStars`.
+        drawSize : `int`
+            The size of the PSF images drawn from the model (from
+            `makePiffStars`).
+        chipnum : `int`, optional
+            The chipnum of the detector in a multi-detector fit.
+        bbox : `lsst.geom.Box2I`, optional
+            The bounding box of the detector image; required with ``chipnum``.
+        exposure : `lsst.afw.image.Exposure`, optional
+            The exposure of this detector; required to write the training
+            sample (``writeTrainingSet``).
+
+        Returns
+        -------
+        psf : `lsst.meas.extensions.piff.PiffPsf`
+            The PSF of the detector.
+        """
+        # This must run before the star data cleanup below, since it needs the
+        # star images.
+        if self.config.writeTrainingSet:
+            if exposure is None:
+                raise ValueError("The exposure is required to write the training sample.")
+            self.trainingSample.run(piffResult, exposure, drawSize, chipnum=chipnum)
+
+        if chipnum is None:
+            result = piffResult
+        else:
+            if bbox is None:
+                raise ValueError("bbox is required to build the PSF of one detector of a "
+                                 "multi-detector fit.")
+            result = self._freezeDetector(piffResult, chipnum, bbox)
 
         if not self.config.debugStarData:
             # For the AIPSF model, fit.params are the latent-space encodings:
@@ -782,7 +1227,7 @@ class PiffPsfDeterminerTask(BasePsfDeterminerTask):
             # downstream tasks (e.g. finalizeCharacterization writes them to
             # the output table).
             keepParams = self.config.modelType == "aipsf"
-            for star in piffResult.stars:
+            for star in result.stars:
                 # Remove large data objects from the stars
                 if not keepParams:
                     del star.fit.params
@@ -793,7 +1238,7 @@ class PiffPsfDeterminerTask(BasePsfDeterminerTask):
                 del star.data.weight
                 del star.data.orig_weight
 
-        return PiffPsf(drawSize, drawSize, piffResult), None
+        return PiffPsf(drawSize, drawSize, result, chipnum=chipnum)
 
 
 measAlg.psfDeterminerRegistry.register("piff", PiffPsfDeterminerTask)

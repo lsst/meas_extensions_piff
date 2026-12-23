@@ -252,6 +252,13 @@ class SpatialModelPsfTestCase(lsst.utils.tests.TestCase):
         writeTrainingSet=False,
         trainingSetLocation=None,
         maxStarsPerDetector=None,
+        latentInterp="polynomial",
+        gpOptimizer="empirical-2pcf",
+        gpKernel=None,
+        gpWhiteNoise=0.0,
+        gpMinStars=20,
+        detectorGridSpacing=256,
+        detectorGridMargin=256,
     ):
         """Setup the starSelector and psfDeterminer
 
@@ -289,6 +296,12 @@ class SpatialModelPsfTestCase(lsst.utils.tests.TestCase):
             Directory for the training sample pickle files.
         maxStarsPerDetector : `int`, optional
             Cap on the number of stars in the training sample.
+        latentInterp : `str`, optional
+            Interpolation of the AIPSF latent space: "polynomial" or "gp".
+        gpOptimizer, gpKernel, gpWhiteNoise, gpMinStars : optional
+            Gaussian process settings; only used if ``latentInterp`` is "gp".
+        detectorGridSpacing, detectorGridMargin : `int`, optional
+            Grid of the frozen per-detector PSF of a multi-detector fit.
         """
         starSelectorClass = measAlg.sourceSelectorRegistry["objectSize"]
         starSelectorConfig = starSelectorClass.ConfigClass()
@@ -332,6 +345,14 @@ class SpatialModelPsfTestCase(lsst.utils.tests.TestCase):
         if trainingSetLocation is not None:
             psfDeterminerConfig.trainingSample.trainingSetLocation = trainingSetLocation
         psfDeterminerConfig.trainingSample.maxStarsPerDetector = maxStarsPerDetector
+
+        psfDeterminerConfig.latentInterp = latentInterp
+        psfDeterminerConfig.gpOptimizer = gpOptimizer
+        psfDeterminerConfig.gpKernel = gpKernel
+        psfDeterminerConfig.gpWhiteNoise = gpWhiteNoise
+        psfDeterminerConfig.gpMinStars = gpMinStars
+        psfDeterminerConfig.detectorGridSpacing = detectorGridSpacing
+        psfDeterminerConfig.detectorGridMargin = detectorGridMargin
 
         if piffPsfConfigYaml is None:
             self.useYaml = False
@@ -842,6 +863,278 @@ class SpatialModelPsfTestCase(lsst.utils.tests.TestCase):
                         )
 
 
+    @unittest.skipUnless(HAVE_AIPSF, "this piff version does not provide AIPSF")
+    def testPiffDeterminer_aipsf_gp(self):
+        """Test the AIPSF model with the Gaussian process latent interpolation
+        on a single detector.
+
+        With a handful of stars the kernel cannot be measured, so the GP uses a
+        fixed kernel (gpOptimizer='none'); this checks the mechanics (latent
+        uncertainties as GP errors, drawing, persistence), not the quality.
+        """
+        with lsst.utils.tests.getTempFilePath(".pth") as modelFile:
+            torch.manual_seed(1234)
+            net = piff.aimodels.Conv2dAutoEncoder(grid_size=25, latent_dim=4, hidden_channels=2)
+            net.eval()
+            piff.aimodels.save_checkpoint(net, modelFile)
+
+            self.setupDeterminer(
+                stampSize=25,
+                modelSize=25,
+                modelType="aipsf",
+                aipsfModelFile=modelFile,
+                latentInterp="gp",
+                gpOptimizer="none",
+                gpKernel="RBF(50.)",
+                gpWhiteNoise=0.1,
+                gpMinStars=1,
+            )
+            metadata = dafBase.PropertyList()
+
+            stars = self.starSelector.run(self.catalog, exposure=self.exposure)
+            psfCandidateList = self.makePsfCandidates.run(
+                stars.sourceCat,
+                exposure=self.exposure
+            ).psfCandidates
+
+            psf, cellSet = self.psfDeterminer.determinePsf(
+                self.exposure,
+                psfCandidateList,
+                metadata,
+                flagKey=self.usePsfFlag
+            )
+
+            piffConfig = self.psfDeterminer._piffConfig
+            self.assertEqual(piffConfig['model']['type'], 'AIPSF')
+            self.assertEqual(piffConfig['model']['latent_errors'], 'jacobian')
+            self.assertEqual(piffConfig['interp']['type'], 'GP')
+            self.assertEqual(piffConfig['interp']['optimizer'], 'none')
+            self.assertEqual(piffConfig['interp']['kernel'], 'RBF(50.)')
+            self.assertEqual(piffConfig['interp']['white_noise'], 0.1)
+            self.assertIsInstance(psf._piffResult.interp, piff.GPInterp)
+            # The latent uncertainties entered the GP (in quadrature with the
+            # white noise).
+            self.assertTrue(np.all(psf._piffResult.interp._y_err > 0.1))
+
+            usedStars = [s for s in psf._piffResult.stars
+                         if not s.is_flagged and not s.is_reserve]
+            self.assertGreater(len(usedStars), 0)
+            self.assertEqual(metadata['numGoodStars'], len(usedStars))
+            self.assertEqual(metadata['numChips'], 1)
+            for s in usedStars:
+                self.assertEqual(len(s.fit.params), 4)
+                self.assertTrue(np.all(np.isfinite(s.fit.params)))
+
+            self.exposure.setPsf(psf)
+            for point in [psf.getAveragePosition(), geom.Point2D(1, 1)]:
+                image = psf.computeKernelImage(point)
+                self.assertTrue(np.all(np.isfinite(image.array)))
+                self.assertEqual(image.getDimensions(), geom.Extent2I(25, 25))
+
+            with lsst.utils.tests.getTempFilePath(".fits") as tmpFile:
+                self.exposure.writeFits(tmpFile)
+                fitsIm = afwImage.ExposureF(tmpFile)
+                copyIm = copy.deepcopy(self.exposure)
+                for newIm in [fitsIm, copyIm]:
+                    for point in [geom.Point2D(0, 0), geom.Point2D(10, 100)]:
+                        self.assertImagesAlmostEqual(
+                            psf.computeImage(point),
+                            newIm.getPsf().computeImage(point)
+                        )
+
+            # There is no lower-order fallback for the GP: too few stars is an error.
+            self.setupDeterminer(
+                stampSize=25,
+                modelSize=25,
+                modelType="aipsf",
+                aipsfModelFile=modelFile,
+                latentInterp="gp",
+                gpOptimizer="none",
+                gpKernel="RBF(50.)",
+                gpWhiteNoise=0.1,
+                gpMinStars=1000,
+            )
+            with self.assertRaises(AlgorithmError):
+                self.psfDeterminer.determinePsf(self.exposure, psfCandidateList, metadata)
+
+    @unittest.skipUnless(HAVE_AIPSF, "this piff version does not provide AIPSF")
+    def testPiffDeterminer_aipsf_focalPlane(self):
+        """Test a single AIPSF+GP fit over two detectors, and the per-detector
+        PSF objects frozen from it.
+        """
+        import os
+        import pickle
+        import tempfile
+        import lsst.afw.cameraGeom as cameraGeom
+        from lsst.afw.cameraGeom.testUtils import DetectorWrapper
+        from lsst.meas.extensions.piff.piffPsf import PiffPsf, makePixelFrameImage
+
+        # Two detectors, the second one offset by 50 mm in the focal plane.
+        det0 = DetectorWrapper(name="det0", id=0).detector
+        det1 = DetectorWrapper(
+            name="det1", id=1,
+            orientation=cameraGeom.Orientation(fpPosition=geom.Point2D(50., 0.)),
+        ).detector
+        exposure0 = self.exposure
+        exposure0.setDetector(det0)
+        exposure0.info.setVisitInfo(afwImage.VisitInfo(id=1234))
+        exposure0.setFilter(afwImage.FilterLabel(band="r", physical="r_test"))
+        exposure1 = afwImage.ExposureF(exposure0, deep=True)
+        exposure1.setDetector(det1)
+
+        stars = self.starSelector.run(self.catalog, exposure=exposure0)
+        cat0 = stars.sourceCat
+        # Source ids must be unique across the detectors of a visit.
+        cat1 = cat0.copy(deep=True)
+        cat1['id'] = cat1['id'] + 100000
+        cands0 = self.makePsfCandidates.run(cat0, exposure=exposure0).psfCandidates
+        cands1 = self.makePsfCandidates.run(cat1, exposure=exposure1).psfCandidates
+
+        with lsst.utils.tests.getTempFilePath(".pth") as modelFile, \
+                tempfile.TemporaryDirectory() as trainingSetLocation:
+            torch.manual_seed(1234)
+            net = piff.aimodels.Conv2dAutoEncoder(grid_size=25, latent_dim=4, hidden_channels=2)
+            net.eval()
+            piff.aimodels.save_checkpoint(net, modelFile)
+
+            self.setupDeterminer(
+                stampSize=25,
+                modelSize=25,
+                modelType="aipsf",
+                aipsfModelFile=modelFile,
+                useCoordinates="field",
+                latentInterp="gp",
+                gpOptimizer="none",
+                gpKernel="RBF(20.)",
+                gpWhiteNoise=0.1,
+                gpMinStars=1,
+                detectorGridSpacing=16,
+                detectorGridMargin=16,
+                writeTrainingSet=True,
+                trainingSetLocation=trainingSetLocation,
+            )
+            determiner = self.psfDeterminer
+
+            s0 = determiner.makePiffStars(exposure0, cands0, chipnum=0)
+            s1 = determiner.makePiffStars(exposure1, cands1, chipnum=1)
+            self.assertGreater(len(s0.stars), 0)
+            self.assertEqual(len(s0.stars), len(s1.stars))
+            for s in s0.stars:
+                self.assertEqual(s.data.properties['chipnum'], 0)
+            for s in s1.stars:
+                self.assertEqual(s.data.properties['chipnum'], 1)
+            # The field angles (arcsec) of the second detector are offset.
+            u0 = np.mean([s.data['u'] for s in s0.stars])
+            u1 = np.mean([s.data['u'] for s in s1.stars])
+            self.assertGreater(u1 - u0, 500.)
+
+            metadata = dafBase.PropertyList()
+            wcs = {0: s0.wcs, 1: s1.wcs}
+            piffResult = determiner.fitPiffStars(
+                s0.stars + s1.stars, wcs, None, s0.scale, band="r", metadata=metadata,
+            )
+            self.assertEqual(set(piffResult.wcs.keys()), {0, 1})
+            self.assertEqual(metadata['numChips'], 2)
+            self.assertEqual(metadata['numAvailStars'], 2*len(s0.stars))
+            self.assertGreater(metadata['numGoodStars'], 0)
+            self.assertIn('avgU', metadata)
+            self.assertNotIn('avgX', metadata)
+            usedIds = determiner.getUsedStarIds(piffResult)
+            self.assertEqual(len(usedIds), metadata['numGoodStars'])
+
+            psfs = {}
+            for chipnum, exposure in [(0, exposure0), (1, exposure1)]:
+                # Reference drawing straight from the multi-detector fit, in
+                # the pixel frame, before the freezing.
+                point = geom.Point2D(55.3, 150.7)
+                refImage = piffResult.draw(
+                    point.getX(), point.getY(), chipnum=chipnum, stamp_size=25, center=True,
+                    image=makePixelFrameImage(piffResult, point.getX(), point.getY(), 25),
+                ).array
+                refImage = refImage / np.sum(refImage)
+
+                psf = determiner.makePiffPsf(
+                    piffResult, s0.drawSize, chipnum=chipnum, bbox=exposure.getBBox(),
+                    exposure=exposure,
+                )
+                psfs[chipnum] = psf
+                self.assertEqual(psf.chipnum, chipnum)
+                self.assertIsInstance(psf._piffResult.interp, piff.GridInterp)
+                self.assertIs(psf._piffResult.model, piffResult.model)
+                self.assertEqual(list(psf._piffResult.wcs.keys()), [chipnum])
+                self.assertIsInstance(psf._piffResult.wcs[chipnum], galsim.PixelScale)
+                chipStars = psf._piffResult.stars
+                self.assertGreater(len(chipStars), 0)
+                for s in chipStars:
+                    self.assertEqual(s.data.properties['chipnum'], chipnum)
+                    self.assertNotIn('image', s.data.__dict__)
+                    self.assertEqual(len(s.fit.params), 4)
+
+                # The frozen PSF reproduces the multi-detector fit.
+                image = psf.computeKernelImage(point)
+                self.assertEqual(image.getDimensions(), geom.Extent2I(25, 25))
+                self.assertTrue(np.all(np.isfinite(image.array)))
+                np.testing.assert_allclose(image.array, refImage, atol=1.e-3)
+
+                self.assertEqual(
+                    psf.getAveragePosition(),
+                    geom.Point2D(
+                        np.mean([s.x for s in chipStars if not s.is_flagged and not s.is_reserve]),
+                        np.mean([s.y for s in chipStars if not s.is_flagged and not s.is_reserve]),
+                    )
+                )
+
+                # The training sample of this detector holds its stars only.
+                fileName = os.path.join(trainingSetLocation, f"1234_{chipnum}_r.pkl")
+                self.assertTrue(os.path.exists(fileName))
+                with open(fileName, "rb") as f:
+                    trainingSample = pickle.load(f)
+                nGood = len([s for s in chipStars if not s.is_flagged and not s.is_reserve])
+                self.assertEqual(len(trainingSample), nGood)
+                for record in trainingSample.values():
+                    self.assertEqual(record["detector"], chipnum)
+                    self.assertEqual(record["starPiff"].shape, (25, 25))
+
+            # The two detectors have different PSFs (the random-weight network
+            # decodes different latents at different field positions).
+            self.assertFalse(np.allclose(
+                psfs[0].computeKernelImage(geom.Point2D(55.3, 150.7)).array,
+                psfs[1].computeKernelImage(geom.Point2D(55.3, 150.7)).array,
+            ))
+
+            # Persistence round trips, for each detector.
+            for chipnum, exposure in [(0, exposure0), (1, exposure1)]:
+                psf = psfs[chipnum]
+                exposure.setPsf(psf)
+                with lsst.utils.tests.getTempFilePath(".fits") as tmpFile:
+                    exposure.writeFits(tmpFile)
+                    fitsIm = afwImage.ExposureF(tmpFile)
+                    copyIm = copy.deepcopy(exposure)
+                    for newIm in [fitsIm, copyIm]:
+                        self.assertEqual(newIm.getPsf().chipnum, chipnum)
+                        for point in [geom.Point2D(0, 0), geom.Point2D(10, 100),
+                                      geom.Point2D(-200, 30)]:
+                            self.assertImagesAlmostEqual(
+                                psf.computeImage(point),
+                                newIm.getPsf().computeImage(point)
+                            )
+
+            # Pickles written without a chipnum (single-detector fits) still read.
+            legacy = PiffPsf._read(pickle.dumps((25, 25, psfs[0]._piffResult)))
+            self.assertIsNone(legacy.chipnum)
+            self.assertImagesAlmostEqual(
+                legacy.computeImage(geom.Point2D(10, 100)),
+                psfs[0].computeImage(geom.Point2D(10, 100)),
+            )
+
+            # The grid center is the average position of a detector without stars.
+            empty = PiffPsf(25, 25, psfs[1]._piffResult, chipnum=1)
+            empty._piffResult = copy.copy(psfs[1]._piffResult)
+            empty._piffResult.stars = []
+            center = psfs[1]._piffResult.interp.center
+            self.assertEqual(empty.getAveragePosition(), geom.Point2D(center[0], center[1]))
+
+
 class piffPsfConfigYamlTestCase(SpatialModelPsfTestCase):
     """A test case to trigger the codepath that uses piffPsfConfigYaml."""
 
@@ -930,13 +1223,36 @@ class PiffConfigTestCase(lsst.utils.tests.TestCase):
         with self.assertRaises(pexConfig.FieldValidationError):
             config.validate()
 
-        # Only pixel coordinates are supported with aipsf (the autoencoder
-        # operates on raw pixel stamps).
-        for useCoordinates in ("field", "sky"):
+        # Pixel and field coordinates are supported with aipsf (the model
+        # draws in the pixel frame whatever the interpolation coordinates),
+        # but not sky coordinates.
+        for useCoordinates in ("pixel", "field"):
             config = self._makeAipsfConfig()
             config.useCoordinates = useCoordinates
-            with self.assertRaises(pexConfig.FieldValidationError):
-                config.validate()
+            config.validate()
+        config = self._makeAipsfConfig()
+        config.useCoordinates = "sky"
+        with self.assertRaises(pexConfig.FieldValidationError):
+            config.validate()
+
+        # The GP latent interpolation is for aipsf only.
+        config = self._makeAipsfConfig()
+        config.latentInterp = "gp"
+        config.validate()
+        config = PiffPsfDeterminerConfig()
+        config.latentInterp = "gp"
+        with self.assertRaises(pexConfig.FieldValidationError):
+            config.validate()
+
+        # The empirical-2pcf GP optimizer builds its own kernel.
+        config = self._makeAipsfConfig()
+        config.latentInterp = "gp"
+        config.gpOptimizer = "empirical-2pcf"
+        config.gpKernel = "RBF(1.)"
+        with self.assertRaises(pexConfig.FieldValidationError):
+            config.validate()
+        config.gpOptimizer = "none"
+        config.validate()
 
         # The aipsf constraints do not apply when a piffPsfConfigYaml overrides
         # the model configuration.
